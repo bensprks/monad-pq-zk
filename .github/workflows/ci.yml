@@ -49,7 +49,7 @@ jobs:
           python-version: "3.12"
       - name: Install pinned Halmos & solvers
         run: pip install --no-cache-dir halmos==0.3.3 z3-solver==4.12.6.0 yices-solver==2.6.4.post23
-      - name: Halmos inventory, field arithmetic, FRI, Rescue24 and verifier encoding
+      - name: Run Halmos and check the expected signatures
         run: |
           python3 -I scripts/check_halmos.py
 

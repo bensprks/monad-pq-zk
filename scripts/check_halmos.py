@@ -1,4 +1,4 @@
-"""Check the reviewed symbolic suite, including signatures and complete path reports."""
+"""Check Halmos results against the symbolic tests tracked in test/halmos.txt."""
 from collections import Counter
 import json
 from pathlib import Path
@@ -13,9 +13,15 @@ def inventory() -> set[str]:
     lines = Path("test/halmos.txt").read_text().splitlines()
     if not lines or len(lines) != len(set(lines)):
         raise ValueError("Empty or duplicate Halmos inventory")
-    declared = Counter((str(path), name) for path in Path("test").rglob("*.halmos.t.sol")
-                       for name in re.findall(r"\bfunction\s+(check_\w+)\s*\(", path.read_text()))
-    reviewed = Counter((line.split(":")[0], line.split(":")[-1].split("(")[0]) for line in lines)
+    declared = Counter(
+        (str(path), name)
+        for path in Path("test").rglob("*.halmos.t.sol")
+        for name in re.findall(r"\bfunction\s+(check_\w+)\s*\(", path.read_text())
+    )
+    reviewed = Counter(
+        (path, signature.partition("(")[0])
+        for path, _, signature in (line.split(":") for line in lines)
+    )
     if declared != reviewed:
         raise ValueError(f"Unreviewed checks: {declared - reviewed}, missing: {reviewed - declared}")
     return set(lines)
@@ -29,9 +35,12 @@ def validate(report: dict, expected: set[str]) -> None:
         for r in results:
             key = f"{suite}:{r['name']}"
             total, success, blocked = r["num_paths"]
-            if (key in seen or r["exitcode"] != 0 or r["num_models"] != 0
-                    or r["num_bounded_loops"] != 0 or blocked != 0 or not 1 <= success <= total):
-                raise ValueError(f"Incomplete or duplicate check: {suite} {r}")
+            if key in seen:
+                raise ValueError(f"Duplicate check: {key}")
+            if r["exitcode"] != 0 or r["num_models"] != 0 or r["num_bounded_loops"] != 0:
+                raise ValueError(f"Failed or truncated check: {suite} {r}")
+            if blocked != 0 or not 1 <= success <= total:
+                raise ValueError(f"Incomplete paths: {suite} {r}")
             seen.add(key)
     if seen != expected or not seen:
         raise ValueError(f"Unexpected checks: {seen - expected}, missing: {expected - seen}")
@@ -64,8 +73,10 @@ def main():
     expected = inventory()
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.json"
-        subprocess.run(["halmos", "--solver-threads", "1", "--contract", ".*SymbolicTest$", "--json-output", str(report),
-                        *sys.argv[1:]], check=True)
+        subprocess.run([
+            "halmos", "--solver-threads", "1", "--contract", ".*SymbolicTest$",
+            "--json-output", str(report), *sys.argv[1:],
+        ], check=True)
         validate(json.loads(report.read_text()), expected)
     print(f"Verified {len(expected)} symbolic checks with no blocked paths or loop cutoffs")
 

@@ -109,47 +109,26 @@ This guard cannot prevent a caller from recreating a commitment from a seed.
 
 ## Verification boundaries
 
-Review each requirement against both the implementation and a case that should
-succeed. A rejection must reach the intended check. A malformed witness,
-unexpected panic or disabled code path can otherwise look like protection.
-The [shielded pool verification walkthrough](https://ethsystems.org/writeups/formally-verifying-a-shielded-pool-from-spec-to-bytecode/)
-and [Ironwood verification guide](https://zcash.github.io/ironwood/formal-verification/guide.html)
-motivate separating specification, witness relation, verifier and executable.
+[Halmos](../test/VerifierWire.halmos.t.sol) checks field slices of 0–128 bytes,
+five Montgomery lanes and the digest and address encoders at fixed offsets.
+The sampling check covers one draw that succeeds within one digest. PoW checks
+cover a zero budget and noncanonical witnesses for budgets of 1–30 bits.
+A valid input must return successfully. The harness catches unexpected reverts
+so the caller can fail the assertion.
 
-| ID | Requirement | Evidence and scope |
-|---|---|---|
-| V1 | A field slice MUST be an integral number of little-endian words below p. Prechecked extension lanes MUST retain their Montgomery values. | [Wire checks](../test/VerifierWire.halmos.t.sol) execute the production scanner for all lengths 0–128 with arbitrary bytes, including unused bytes. They compare the five-lane codec with scalar packing at one offset. [Withdrawal tests](../test/examples/Rescue24WithdrawVerifier.t.sol) add p at every one of the 1,562 field offsets of proof 0 and require the canonicality error. |
-| V2 | Public digests MUST reject noncanonical lanes. Addresses MUST round-trip within six limbs. Changing any public input MUST invalidate the fixed proof. | The wire checks prove the two encoder properties at fixed offsets. [Native verification](../prover/tests/verifier_boundary.rs) reproduces the exact small-profile EVM fixture. On that trace, incrementing each of the first 26 values fails a row check. The six recipient limbs bind through Fiat–Shamir alone. Holding the Solidity challenges fixed isolates this distinction. Both full verifiers reject all 32 changes at OOD grinding. Separate native proofs with OOD grinding disabled accept each intended recipient and reject individual limb substitutions at the PCS. |
-| V3 | The challenger MUST consume bytes in the specified order, skip rejected candidates and enforce PoW encodings. | Symbolic sampling covers one base-field draw conditional on acceptance in one digest. Zero-budget PoW accepts only zero without absorbing it. Noncanonical witnesses fail for budgets 1–30. Refill, multiple squeezes and valid nonzero work still rely on differential tests. |
-| V4 | The verifier MUST consume exactly the declared proof and all required siblings. | Two EVM fixtures cover length changes at fixed and variable boundaries with the backing bytes intact. Removing or repeating a final sibling with a consistent count in each of five trees must fail at the Merkle check. The native PCS rejects the matching typed edits to proof 0. These are selected shapes and boundaries. |
-
-The withdrawal fixtures above use deterministic test parameters. Their use
-here establishes specific execution results. It gives no production security
-estimate. The reference recipient is public context. A downstream pool must
-separately bind the recipient, token, amount, fee, chain, contract, action and
-other effects of settlement to its own statement.
-
-### Reading the symbolic results
+In the reference withdrawal, the first 26 public values enter the row
+constraints. The six recipient limbs bind through the transcript alone.
+The [Solidity tests](../test/examples/Rescue24WithdrawVerifier.t.sol) hold the
+challenges fixed to isolate the row checks. The [Rust tests](../prover/tests/verifier_boundary.rs)
+also disable out-of-domain grinding to test recipient binding at the PCS.
+Both verifiers reject changes to each public value and missing or repeated
+Merkle siblings on the shared fixture. Solidity also checks field encodings
+and proof lengths. These are deterministic test profiles.
 
 Run `python3 -I scripts/check_halmos.py` with the pinned CI tools. The runner
-compares source declarations and completed signatures to [the reviewed inventory](../test/halmos.txt).
-It rejects failure, missing or duplicate results, no successful path, blocked
-paths, counterexamples and loop cutoffs. Negative report controls run on each
-invocation. A successful path alone cannot establish that each branch is
-reachable. Review assumptions, reverting paths, positive controls and any
-inventory change alongside the code.
-
-The arithmetic and grouping suites have narrower scopes than their contract
-names might suggest. Grouping enumerates restricted growth strings (5, 5 and
-15 partitions), five limb positions and one concrete query per path. Packed
-arithmetic includes independent bounded partial sums. Repeated-product and
-replicated-lane tests remain special cases. Some Rescue checks restate local
-arithmetic identities, including the two 30-bit limbs of the reference
-withdrawal. They assume the bit and row relations. They do not establish
-the AIR wiring, all hash rounds or a downstream three-limb balance equation.
-
-A next review should compare a machine-readable transcript specification
-against the full typed verifier and generated EVM under the same profile,
-including rejection, refill, query reuse and every domain boundary. A separate
-refinement argument is needed for code generation and compilation. Keep the
-extractor and joint simulator obligations above open even if all tests pass.
+checks the [expected signatures](../test/halmos.txt), successful paths, blocked
+paths and loop cutoffs. Grouping enumerates 5, 5 and 15 partitions, five limb
+positions and one concrete query per path. Arithmetic checks include bounded
+partial sums. Repeated products and replicated lanes are special cases.
+The reference withdrawal's two 30-bit limbs assume the stated bit and row
+relations. These checks do not prove the full AIR, compiler or verifier.

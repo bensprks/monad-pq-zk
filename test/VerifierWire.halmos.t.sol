@@ -6,8 +6,8 @@ import {EF5, KoalaBear5} from "../src/fields/KoalaBear5.sol";
 import {PublicInputs} from "../src/stark/PublicInputs.sol";
 import {KeccakSponge} from "../src/crypto/KeccakSponge.sol";
 
-/// @dev Keep the reverting production checks behind an external call. Both success and
-///      rejection must reach the caller's assertions, including the exact error on failure.
+/// @dev An ordinary revert ends a Halmos path without violating an assertion.
+///      Keep input assumptions in the caller and check every production call's outcome.
 /// @custom:halmos --loop 8
 contract VerifierWireSymbolicTest is Test {
     uint256 private constant PRIME = 2 ** 31 - 2 ** 24 + 1;
@@ -66,30 +66,41 @@ contract VerifierWireSymbolicTest is Test {
         if (!ok) assert(err.length == 4 && bytes4(err) == KoalaBear5.NonCanonicalFieldElement.selector);
     }
 
-    /// @dev Decode the five prechecked Montgomery lanes directly from the ABI word.
-    ///      The unused twelve bytes are arbitrary, including non-canonical lanes.
-    function check_wireMontgomery(bytes32 word) public pure {
-        vm.assume(_bad(word, 20) == 0);
+    function montgomery(bytes32) external pure returns (uint256, bytes32 stored) {
         EF5 raw = KoalaBear5.readMontLE(4);
+        KoalaBear5.writeMemMontLE(0, raw);
+        assembly ("memory-safe") {
+            stored := mload(0)
+        }
+        return (EF5.unwrap(raw), stored);
+    }
+
+    /// @dev Only the first five lanes are prechecked. The unused twelve bytes are arbitrary.
+    function check_wireMontgomery(bytes32 word) public view {
+        vm.assume(_bad(word, 20) == 0);
         uint256 expected;
         for (uint256 i = 0; i < 5; ++i) {
             expected |= _le(word, i * 4) << (i * 48);
         }
-        assert(EF5.unwrap(raw) == expected);
-        KoalaBear5.writeMemMontLE(0, raw);
-        bytes32 stored;
-        assembly ("memory-safe") {
-            stored := mload(0)
+        try this.montgomery(word) returns (uint256 raw, bytes32 stored) {
+            assert(raw == expected);
+            assert(stored == bytes32(bytes20(word)));
+        } catch {
+            assert(false);
         }
-        assert(stored == bytes32(bytes20(word)));
     }
 
-    /// @dev Check one squeeze, conditional on acceptance within this digest.
-    ///      Plonky3 pops bytes from the end and reads each four-byte group as LE.
-    function check_wireSample(bytes32 digestWord) public pure {
+    function sample(bytes32 digestWord) external pure returns (uint256, uint256) {
         KeccakSponge.State memory s = KeccakSponge.init(digestWord, 32);
         s.outWord = digestWord;
         s.outRem = 32;
+        uint256 value = KeccakSponge.sampleBase(s);
+        return (value, s.outRem);
+    }
+
+    /// @dev Plonky3 pops bytes from the end and reads each four-byte group as LE.
+    ///      This covers one squeeze that succeeds within the first digest.
+    function check_wireSample(bytes32 digestWord) public view {
         uint256 expected;
         uint256 remaining = 32;
         for (uint256 i = 0; i < 8; ++i) {
@@ -99,8 +110,11 @@ contract VerifierWireSymbolicTest is Test {
             if (expected < PRIME) break;
         }
         vm.assume(expected < PRIME);
-        assert(KeccakSponge.sampleBase(s) == expected);
-        assert(s.outRem == remaining);
+        try this.sample(digestWord) returns (uint256 value, uint256 left) {
+            assert(value == expected && left == remaining);
+        } catch {
+            assert(false);
+        }
     }
 
     function pow(bytes32, bytes32 seed, uint256 bits) external pure returns (bool) {
@@ -150,18 +164,28 @@ contract VerifierWireSymbolicTest is Test {
         else assert(data.length == 4 && bytes4(data) == PublicInputs.NonCanonicalDigest.selector);
     }
 
-    /// @dev The transcript-only address is encoded losslessly in its six slots.
-    function check_wireAddress(address account, uint32 before, uint32 afterValue) public pure {
-        uint32[] memory inputs = new uint32[](8);
+    function encodeAddress(address account, uint32 before, uint32 afterValue)
+        external
+        pure
+        returns (uint32[] memory inputs)
+    {
+        inputs = new uint32[](8);
         inputs[0] = before;
         inputs[7] = afterValue;
         PublicInputs.writeAddress(inputs, 1, account);
-        assert(inputs[0] == before && inputs[7] == afterValue);
-        uint256 decoded;
-        for (uint256 i = 6; i != 0; --i) {
-            assert(inputs[i] < (i == 6 ? 1 << 25 : 1 << 27));
-            decoded = (decoded << 27) | inputs[i];
+    }
+
+    function check_wireAddress(address account, uint32 before, uint32 afterValue) public view {
+        try this.encodeAddress(account, before, afterValue) returns (uint32[] memory inputs) {
+            assert(inputs[0] == before && inputs[7] == afterValue);
+            uint256 decoded;
+            for (uint256 i = 6; i != 0; --i) {
+                assert(inputs[i] < (i == 6 ? 1 << 25 : 1 << 27));
+                decoded = (decoded << 27) | inputs[i];
+            }
+            assert(decoded == uint160(account));
+        } catch {
+            assert(false);
         }
-        assert(decoded == uint160(account));
     }
 }

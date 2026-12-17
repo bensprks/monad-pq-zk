@@ -182,57 +182,55 @@ contract Rescue24WithdrawVerifierTest is Test {
         verifier.verify(longer, proof);
     }
 
+    struct Section {
+        string name;
+        bytes4[3] errors;
+    }
+
     function test_RejectsMutationInEveryProofSection() public view {
         (string memory json, uint32[] memory pis, bytes memory proof) = _load(FIXTURE);
-        string[14] memory names = [
-            "trace_commitment",
-            "quotient_commitment",
-            "ood_pow",
-            "opened_trace_local",
-            "opened_trace_next",
-            "opened_quotient",
-            "opened_random",
-            "pcs_random_openings",
-            "pcs_batch_pow",
-            "pcs_commit_phase",
-            "pcs_final_poly",
-            "pcs_query_pow",
-            "pcs_input_openings",
-            "pcs_fri_openings"
+        // The first, middle and last bytes need not fail at the same stage.
+        // Some next-row columns do not enter the constraint identity.
+        bytes4 pow = KeccakSponge.InvalidProofOfWork.selector;
+        bytes4 ood = IStarkVerifier.InvalidProof.selector;
+        bytes4 path = PrunedMerkle.InvalidMerkleProof.selector;
+        Section[14] memory sections = [
+            Section("trace_commitment", [pow, pow, pow]),
+            Section("quotient_commitment", [pow, pow, pow]),
+            Section("ood_pow", [pow, pow, pow]),
+            Section("opened_trace_local", [ood, ood, ood]),
+            Section("opened_trace_next", [ood, pow, ood]),
+            Section("opened_quotient", [ood, ood, ood]),
+            Section("opened_random", [pow, pow, pow]),
+            Section("pcs_random_openings", [pow, pow, pow]),
+            Section("pcs_batch_pow", [pow, pow, pow]),
+            Section("pcs_commit_phase", [pow, pow, pow]),
+            Section("pcs_final_poly", [pow, pow, pow]),
+            Section("pcs_query_pow", [pow, pow, pow]),
+            Section("pcs_input_openings", [path, path, path]),
+            Section("pcs_fri_openings", [path, path, path])
         ];
-        for (uint256 i = 0; i < names.length; ++i) {
-            uint256[2] memory sec = _section(json, names[i]);
-            assertGt(sec[1], sec[0], names[i]);
-            uint256[3] memory offs = [sec[0], (sec[0] + sec[1]) / 2, sec[1] - 1];
-            for (uint256 j = 0; j < 3; ++j) {
+        uint256 cursor;
+        for (uint256 i = 0; i < sections.length; ++i) {
+            Section memory section = sections[i];
+            uint256[2] memory span = _section(json, section.name);
+            assertEq(span[0], cursor, section.name);
+            assertGt(span[1], span[0], section.name);
+            uint256[3] memory offsets = [span[0], (span[0] + span[1]) / 2, span[1] - 1];
+            for (uint256 j = 0; j < offsets.length; ++j) {
                 bytes memory bad = bytes.concat(proof);
-                bad[offs[j]] = bytes1(uint8(bad[offs[j]]) ^ 1);
-                // A bit flip can affect the OOD identity or the transcript.
-                // Never count a panic, ABI decoding error or gas exhaustion.
-                (bool ok, bytes memory err) = address(verifier).staticcall(abi.encodeCall(verifier.verify, (pis, bad)));
-                assertFalse(ok);
-                assertEq(err.length, 4);
-                if (i >= 12) {
-                    assertEq(bytes4(err), PrunedMerkle.InvalidMerkleProof.selector);
-                } else if (i >= 3 && i <= 5) {
-                    assertTrue(
-                        bytes4(err) == IStarkVerifier.InvalidProof.selector
-                            || bytes4(err) == KeccakSponge.InvalidProofOfWork.selector
-                    );
-                } else {
-                    assertEq(bytes4(err), KeccakSponge.InvalidProofOfWork.selector);
-                }
+                bad[offsets[j]] ^= 0x01;
+                _rejectCall(abi.encodeCall(verifier.verify, (pis, bad)), section.errors[j]);
             }
+            cursor = span[1];
         }
-        assertEq(_section(json, "trace_commitment")[0], 0);
-        assertEq(_section(json, "pcs_fri_openings")[1], proof.length);
+        assertEq(cursor, proof.length);
     }
 
     function test_RejectsCrossProof() public {
         (, uint32[] memory pis0, bytes memory proof0) = _load(FIXTURE);
         (, uint32[] memory pis1, bytes memory proof1) = _loadAt(FIXTURE, 1);
 
-        // Cross-proof mismatch.
         vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
         verifier.verify(pis1, proof0);
         vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
@@ -292,8 +290,8 @@ contract Rescue24WithdrawVerifierTest is Test {
         fields += _rejectAliases(pis, proof, cursor, end);
         cursor = end;
         for (uint256 i = 0; i < 5; ++i) {
-            (uint256 count, uint256 next) = _tree(proof, cursor, i);
-            fields += _rejectAliases(pis, proof, cursor, count);
+            (uint256 countOffset, uint256 next) = _tree(proof, cursor, i);
+            fields += _rejectAliases(pis, proof, cursor, countOffset);
             cursor = next;
         }
         assertEq(cursor, proof.length);
@@ -315,11 +313,15 @@ contract Rescue24WithdrawVerifierTest is Test {
 
     // Two queries per tree. Input leaves include five hiding columns, FRI leaves
     // omit the folded value. Each leaf carries eight salt elements.
-    function _tree(bytes memory proof, uint256 start, uint256 i) private pure returns (uint256 count, uint256 end) {
+    function _tree(bytes memory proof, uint256 start, uint256 i)
+        private
+        pure
+        returns (uint256 countOffset, uint256 end)
+    {
         uint256[5] memory data = [uint256((73 + 5) * 4), (45 + 5) * 4, 7 * 20, 7 * 20, 3 * 20];
-        count = start + 2 * (data[i] + 8 * 4);
-        uint256 siblings = (uint256(uint8(proof[count])) << 8) | uint8(proof[count + 1]);
-        end = count + 2 + siblings * 32;
+        countOffset = start + 2 * (data[i] + 8 * 4);
+        uint256 siblings = (uint256(uint8(proof[countOffset])) << 8) | uint8(proof[countOffset + 1]);
+        end = countOffset + 2 + siblings * 32;
     }
 
     /// @dev Shorten only the ABI length word, leaving every genuine proof byte in calldata.
@@ -343,11 +345,11 @@ contract Rescue24WithdrawVerifierTest is Test {
                 _wrongLength(callData, base, commit + j * 36 - 1);
             }
             for (uint256 j = 0; j < 5; ++j) {
-                (uint256 count, uint256 next) = _tree(proof, cursor, j);
-                _wrongLength(callData, base, count - 1);
-                _wrongLength(callData, base, count + 1);
+                (uint256 countOffset, uint256 next) = _tree(proof, cursor, j);
+                _wrongLength(callData, base, countOffset - 1);
+                _wrongLength(callData, base, countOffset + 1);
                 _wrongLength(callData, base, next - 1);
-                _checkSiblings(pis, proof, count, next);
+                _checkSiblings(pis, proof, countOffset, next);
                 cursor = next;
             }
             assertEq(cursor, proof.length);
@@ -361,14 +363,14 @@ contract Rescue24WithdrawVerifierTest is Test {
         }
     }
 
-    // Keep the length and count consistent with the edited path so rejection
+    // Keep the length and sibling count consistent with the edited path so rejection
     // must come from the tree walker. Match the typed Rust mutations on proof 0.
-    function _checkSiblings(uint32[] memory pis, bytes memory proof, uint256 count, uint256 end) private view {
-        uint8 low = uint8(proof[count + 1]);
+    function _checkSiblings(uint32[] memory pis, bytes memory proof, uint256 countOffset, uint256 end) private view {
+        uint8 low = uint8(proof[countOffset + 1]);
         bytes memory shorter = bytes.concat(proof.slice(0, end - 32), proof.slice(end));
-        shorter[count + 1] = bytes1(low - 1);
+        shorter[countOffset + 1] = bytes1(low - 1);
         bytes memory longer = bytes.concat(proof.slice(0, end), proof.slice(end - 32));
-        longer[count + 1] = bytes1(low + 1);
+        longer[countOffset + 1] = bytes1(low + 1);
         _rejectCall(abi.encodeCall(IStarkVerifier.verify, (pis, shorter)), PrunedMerkle.InvalidMerkleProof.selector);
         _rejectCall(abi.encodeCall(IStarkVerifier.verify, (pis, longer)), PrunedMerkle.InvalidMerkleProof.selector);
     }
