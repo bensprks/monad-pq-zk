@@ -2,8 +2,11 @@
 pragma solidity ^0.8.30;
 
 import {Test} from "forge-std/Test.sol";
+import {LibBytes} from "solady/utils/LibBytes.sol";
 import {stdJson} from "forge-std/StdJson.sol";
-import {KoalaBear5} from "../../src/fields/KoalaBear5.sol";
+import {KeccakSponge} from "../../src/crypto/KeccakSponge.sol";
+import {PrunedMerkle} from "../../src/crypto/PrunedMerkle.sol";
+import {EF5, KoalaBear5} from "../../src/fields/KoalaBear5.sol";
 import {IStarkVerifier} from "../../src/interfaces/IStarkVerifier.sol";
 import {UniStarkVerifier} from "../../src/stark/UniStarkVerifier.sol";
 import {PublicInputs} from "../../src/stark/PublicInputs.sol";
@@ -26,11 +29,24 @@ contract Rescue24ConfigProbe is Rescue24WithdrawVerifier {
     }
 }
 
+/// @dev Only for the known canonical fixture. Hold the exporter's challenges
+///      fixed to isolate the constraint identity from Fiat-Shamir and the PCS.
+contract Rescue24ConstraintProbe is Rescue24TestStarkVerifier {
+    function checkAt(bytes calldata proof, uint256[] memory inputs, EF5 alpha, EF5 zeta) external view {
+        uint256 base;
+        assembly ("memory-safe") {
+            base := proof.offset
+        }
+        _checkConstraints(base, inputs, alpha, zeta, new EF5[](0));
+    }
+}
+
 /// @title Rescue24WithdrawVerifierTest
 /// @notice Differential and structured mutation tests for `Rescue24WithdrawVerifier` (Athena
 ///         `RESCUE(p, 24, 8)` true capacity-8 sponge withdrawal circuit with recipient binding).
 contract Rescue24WithdrawVerifierTest is Test {
     using stdJson for string;
+    using LibBytes for bytes;
 
     string private constant FIXTURE = "test/fixtures/stark/rescue24/";
     uint256 private constant P = KoalaBear5.P;
@@ -111,16 +127,43 @@ contract Rescue24WithdrawVerifierTest is Test {
         for (uint256 i = 0; i < 6; ++i) {
             bad[26 + i] = attacker[i];
         }
-        vm.expectRevert();
+        vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
         verifier.verify(bad, proof);
     }
 
-    function test_RejectsEveryPublicInputPlusOneAndWrongLengths() public {
+    /// @dev Compare with the independent row checks in prover/tests/verifier_boundary.rs.
+    function test_FixedChallengesSeparateAIRFromRecipientContext() public {
+        Rescue24ConstraintProbe probe = new Rescue24ConstraintProbe();
+        (string memory json,, bytes memory proof) = _load(FIXTURE);
+        uint256[] memory inputs = json.readUintArray(".proofs[0].public_inputs");
+        EF5 alpha = _challenge(json, ".challenges.alpha");
+        EF5 zeta = _challenge(json, ".challenges.zeta");
+        probe.checkAt(proof, inputs, alpha, zeta);
+        for (uint256 i = 0; i < inputs.length; ++i) {
+            uint256 original = inputs[i];
+            inputs[i] = addmod(original, 1, P);
+            if (i < 26) vm.expectRevert(IStarkVerifier.InvalidProof.selector);
+            probe.checkAt(proof, inputs, alpha, zeta);
+            inputs[i] = original;
+        }
+    }
+
+    function _challenge(string memory json, string memory path) private pure returns (EF5) {
+        uint256[] memory c = json.readUintArray(path);
+        return KoalaBear5.pack(c[0], c[1], c[2], c[3], c[4]);
+    }
+
+    function test_RejectsEveryPublicInputPlusOneOrPlusPAndWrongLengths() public {
         (, uint32[] memory pis, bytes memory proof) = _load(FIXTURE);
         for (uint256 i = 0; i < pis.length; ++i) {
             uint32[] memory bad = _copy(pis);
+            // The typed verifier rejects these same 32 cases at OOD grinding
+            // (prover/tests/verifier_boundary.rs). A field alias must fail earlier.
             bad[i] = uint32(addmod(pis[i], 1, P));
-            vm.expectRevert();
+            vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
+            verifier.verify(bad, proof);
+            bad[i] = uint32(uint256(pis[i]) + P);
+            vm.expectRevert(IStarkVerifier.InvalidProof.selector);
             verifier.verify(bad, proof);
         }
 
@@ -139,7 +182,7 @@ contract Rescue24WithdrawVerifierTest is Test {
         verifier.verify(longer, proof);
     }
 
-    function test_RejectsMutationInEveryProofSection() public {
+    function test_RejectsMutationInEveryProofSection() public view {
         (string memory json, uint32[] memory pis, bytes memory proof) = _load(FIXTURE);
         string[14] memory names = [
             "trace_commitment",
@@ -164,44 +207,35 @@ contract Rescue24WithdrawVerifierTest is Test {
             for (uint256 j = 0; j < 3; ++j) {
                 bytes memory bad = bytes.concat(proof);
                 bad[offs[j]] = bytes1(uint8(bad[offs[j]]) ^ 1);
-                vm.expectRevert();
-                verifier.verify(pis, bad);
+                // A bit flip can affect the OOD identity or the transcript.
+                // Never count a panic, ABI decoding error or gas exhaustion.
+                (bool ok, bytes memory err) = address(verifier).staticcall(abi.encodeCall(verifier.verify, (pis, bad)));
+                assertFalse(ok);
+                assertEq(err.length, 4);
+                if (i >= 12) {
+                    assertEq(bytes4(err), PrunedMerkle.InvalidMerkleProof.selector);
+                } else if (i >= 3 && i <= 5) {
+                    assertTrue(
+                        bytes4(err) == IStarkVerifier.InvalidProof.selector
+                            || bytes4(err) == KeccakSponge.InvalidProofOfWork.selector
+                    );
+                } else {
+                    assertEq(bytes4(err), KeccakSponge.InvalidProofOfWork.selector);
+                }
             }
         }
         assertEq(_section(json, "trace_commitment")[0], 0);
         assertEq(_section(json, "pcs_fri_openings")[1], proof.length);
     }
 
-    function test_RejectsNonCanonicalTrailingTruncatedAndCrossProof() public {
-        (string memory json, uint32[] memory pis0, bytes memory proof0) = _load(FIXTURE);
+    function test_RejectsCrossProof() public {
+        (, uint32[] memory pis0, bytes memory proof0) = _load(FIXTURE);
         (, uint32[] memory pis1, bytes memory proof1) = _loadAt(FIXTURE, 1);
 
-        // Non-canonical proof field element (x + P).
-        uint256 off = _section(json, "opened_trace_local")[0];
-        vm.expectRevert(KoalaBear5.NonCanonicalFieldElement.selector);
-        verifier.verify(pis0, _addPLE(proof0, off));
-
-        // Non-canonical public input (x + P).
-        uint32[] memory badPi = _copy(pis0);
-        badPi[26] = uint32(uint256(pis0[26]) + P);
-        vm.expectRevert(IStarkVerifier.InvalidProof.selector);
-        verifier.verify(badPi, proof0);
-
-        // Trailing and truncated calldata.
-        vm.expectRevert();
-        verifier.verify(pis0, bytes.concat(proof0, hex"00"));
-
-        bytes memory shortProof = new bytes(proof0.length - 1);
-        for (uint256 i = 0; i < shortProof.length; ++i) {
-            shortProof[i] = proof0[i];
-        }
-        vm.expectRevert();
-        verifier.verify(pis0, shortProof);
-
         // Cross-proof mismatch.
-        vm.expectRevert();
+        vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
         verifier.verify(pis1, proof0);
-        vm.expectRevert();
+        vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
         verifier.verify(pis0, proof1);
     }
 
@@ -216,7 +250,7 @@ contract Rescue24WithdrawVerifierTest is Test {
         assertTrue(verifier100.configHash() != verifier.configHash());
 
         (, uint32[] memory pis, bytes memory testProof) = _load(FIXTURE);
-        vm.expectRevert();
+        vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
         verifier100.verify(pis, testProof);
     }
 
@@ -236,24 +270,124 @@ contract Rescue24WithdrawVerifierTest is Test {
         assertTrue(verifier128.configHash() != verifier100.configHash());
 
         (, uint32[] memory pis, bytes memory testProof) = _load(FIXTURE);
-        vm.expectRevert();
+        vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
         verifier128.verify(pis, testProof);
     }
 
-    function test_RejectsNonCanonical248BitLeafSaltInInputAndFriOpenings() public {
+    /// @dev Walk the flat test profile independently of the exporter's field offsets.
+    ///      x + P represents the same field element. Require the canonicality error,
+    ///      even where a downstream transcript or Merkle check would reject it too.
+    function test_RejectsEveryNonCanonicalProofField() public {
         (string memory json, uint32[] memory pis, bytes memory proof) = _load(FIXTURE);
-        // Input opening leaf layout for trace matrix (73 public + 5 random = 78 elems = 312 B, then 8 salt elems = 32 B).
-        uint256 inOff = _section(json, "pcs_input_openings")[0];
-        for (uint256 s = 0; s < 8; ++s) {
-            vm.expectRevert(KoalaBear5.NonCanonicalFieldElement.selector);
-            verifier.verify(pis, _addPLE(proof, inOff + 78 * 4 + s * 4));
+        verifier.verify(pis, proof);
+        // Two roots, OOD witness, two trace points, merged quotient + randomizer,
+        // three hiding openings (five extension elements each), batch witness.
+        uint256 cursor = 64 + 4 + (2 * 73 + 9 * 5 + 3 * 5) * 20 + 4;
+        uint256 fields = _rejectAliases(pis, proof, 64, cursor);
+        for (uint256 i = 0; i < 3; ++i) {
+            fields += _rejectAliases(pis, proof, cursor + 32, cursor + 36);
+            cursor += 36;
         }
-        // FRI round 0 opening entry layout (arity 8 -> 7 sibling EF5s = 140 B, then 8 salt elems = 32 B).
-        uint256 friOff = _section(json, "pcs_fri_openings")[0];
-        for (uint256 s = 0; s < 8; ++s) {
-            vm.expectRevert(KoalaBear5.NonCanonicalFieldElement.selector);
-            verifier.verify(pis, _addPLE(proof, friOff + 7 * 20 + s * 4));
+        uint256 end = cursor + 4 * 20 + 4; // final polynomial, query witness
+        fields += _rejectAliases(pis, proof, cursor, end);
+        cursor = end;
+        for (uint256 i = 0; i < 5; ++i) {
+            (uint256 count, uint256 next) = _tree(proof, cursor, i);
+            fields += _rejectAliases(pis, proof, cursor, count);
+            cursor = next;
         }
+        assertEq(cursor, proof.length);
+        assertEq(fields, json.readUint(".field_layout_count"));
+    }
+
+    function _rejectAliases(uint32[] memory pis, bytes memory proof, uint256 start, uint256 end)
+        private
+        returns (uint256)
+    {
+        assertGt(end, start);
+        assertEq((end - start) % 4, 0);
+        for (uint256 off = start; off < end; off += 4) {
+            vm.expectRevert(KoalaBear5.NonCanonicalFieldElement.selector);
+            verifier.verify(pis, _addPLE(proof, off));
+        }
+        return (end - start) / 4;
+    }
+
+    // Two queries per tree. Input leaves include five hiding columns, FRI leaves
+    // omit the folded value. Each leaf carries eight salt elements.
+    function _tree(bytes memory proof, uint256 start, uint256 i) private pure returns (uint256 count, uint256 end) {
+        uint256[5] memory data = [uint256((73 + 5) * 4), (45 + 5) * 4, 7 * 20, 7 * 20, 3 * 20];
+        count = start + 2 * (data[i] + 8 * 4);
+        uint256 siblings = (uint256(uint8(proof[count])) << 8) | uint8(proof[count + 1]);
+        end = count + 2 + siblings * 32;
+    }
+
+    /// @dev Shorten only the ABI length word, leaving every genuine proof byte in calldata.
+    ///      Acceptance must depend on the declared proof slice, including at variable-size paths.
+    function test_ExactProofFraming() public view {
+        for (uint256 i = 0; i < 2; ++i) {
+            (string memory json, uint32[] memory pis, bytes memory proof) = _loadAt(FIXTURE, i);
+            bytes memory callData = abi.encodeCall(IStarkVerifier.verify, (pis, proof));
+            (bool accepted,) = address(verifier).staticcall(callData);
+            assertTrue(accepted);
+            uint256 base = callData.length - ((proof.length + 31) & ~uint256(31));
+            uint256 cursor = _section(json, "pcs_input_openings")[0];
+            // The fixed sections have the same offsets for both proofs.
+            string[6] memory fixedSections =
+                ["ood_pow", "opened_random", "pcs_random_openings", "pcs_batch_pow", "pcs_final_poly", "pcs_query_pow"];
+            for (uint256 j = 0; j < fixedSections.length; ++j) {
+                _wrongLength(callData, base, _section(json, fixedSections[j])[1] - 1);
+            }
+            uint256 commit = _section(json, "pcs_commit_phase")[0];
+            for (uint256 j = 1; j <= 3; ++j) {
+                _wrongLength(callData, base, commit + j * 36 - 1);
+            }
+            for (uint256 j = 0; j < 5; ++j) {
+                (uint256 count, uint256 next) = _tree(proof, cursor, j);
+                _wrongLength(callData, base, count - 1);
+                _wrongLength(callData, base, count + 1);
+                _wrongLength(callData, base, next - 1);
+                _checkSiblings(pis, proof, count, next);
+                cursor = next;
+            }
+            assertEq(cursor, proof.length);
+            // The ABI padding supplies actual trailing zero bytes.
+            assertGt(callData.length - base, proof.length);
+            _wrongLength(callData, base, proof.length + 1);
+            _wrongLength(callData, base, callData.length - base);
+            _setLength(callData, base, proof.length);
+            (accepted,) = address(verifier).staticcall(callData);
+            assertTrue(accepted);
+        }
+    }
+
+    // Keep the length and count consistent with the edited path so rejection
+    // must come from the tree walker. Match the typed Rust mutations on proof 0.
+    function _checkSiblings(uint32[] memory pis, bytes memory proof, uint256 count, uint256 end) private view {
+        uint8 low = uint8(proof[count + 1]);
+        bytes memory shorter = bytes.concat(proof.slice(0, end - 32), proof.slice(end));
+        shorter[count + 1] = bytes1(low - 1);
+        bytes memory longer = bytes.concat(proof.slice(0, end), proof.slice(end - 32));
+        longer[count + 1] = bytes1(low + 1);
+        _rejectCall(abi.encodeCall(IStarkVerifier.verify, (pis, shorter)), PrunedMerkle.InvalidMerkleProof.selector);
+        _rejectCall(abi.encodeCall(IStarkVerifier.verify, (pis, longer)), PrunedMerkle.InvalidMerkleProof.selector);
+    }
+
+    function _setLength(bytes memory callData, uint256 base, uint256 len) private pure {
+        assembly ("memory-safe") {
+            mstore(add(callData, base), len)
+        }
+    }
+
+    function _wrongLength(bytes memory callData, uint256 base, uint256 len) private view {
+        _setLength(callData, base, len);
+        _rejectCall(callData, IStarkVerifier.InvalidProof.selector);
+    }
+
+    function _rejectCall(bytes memory callData, bytes4 selector) private view {
+        (bool ok, bytes memory err) = address(verifier).staticcall(callData);
+        assertFalse(ok);
+        assertEq(err, abi.encodeWithSelector(selector));
     }
 
     function test_RejectsWrongRescue24ConstructorShape() public {
