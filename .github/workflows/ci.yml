@@ -77,7 +77,6 @@ jobs:
             cd prover
             cargo clippy --locked --all-targets -- -D warnings
             cargo test --locked
-            cargo test --locked --release --test verifier_boundary
             cargo build --locked --release --bins
           )
           TMP=$(mktemp -d)

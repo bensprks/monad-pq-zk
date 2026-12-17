@@ -110,7 +110,8 @@ This guard cannot prevent a caller from recreating a commitment from a seed.
 ## Verification boundaries
 
 [Halmos](../test/VerifierWire.halmos.t.sol) checks field slices of 0–128 bytes,
-five Montgomery lanes and the digest and address encoders at fixed offsets.
+raw packing of five 32-bit lanes, conversion from Montgomery form after
+range checks, and the digest and address encoders at fixed offsets.
 The sampling check covers one draw that succeeds within one digest. PoW checks
 cover a zero budget and noncanonical witnesses for budgets of 1–30 bits.
 A valid input must return successfully. The harness catches unexpected reverts

@@ -157,8 +157,8 @@ contract Rescue24WithdrawVerifierTest is Test {
         (, uint32[] memory pis, bytes memory proof) = _load(FIXTURE);
         for (uint256 i = 0; i < pis.length; ++i) {
             uint32[] memory bad = _copy(pis);
-            // The typed verifier rejects these same 32 cases at OOD grinding
-            // (prover/tests/verifier_boundary.rs). A field alias must fail earlier.
+            // Both verifiers reject these 32 changes at OOD grinding. With a different
+            // fixture, a changed input can pass the 8-bit grind and fail later.
             bad[i] = uint32(addmod(pis[i], 1, P));
             vm.expectRevert(KeccakSponge.InvalidProofOfWork.selector);
             verifier.verify(bad, proof);

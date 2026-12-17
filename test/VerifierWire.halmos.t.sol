@@ -75,9 +75,8 @@ contract VerifierWireSymbolicTest is Test {
         return (EF5.unwrap(raw), stored);
     }
 
-    /// @dev Only the first five lanes are prechecked. The unused twelve bytes are arbitrary.
-    function check_wireMontgomery(bytes32 word) public view {
-        vm.assume(_bad(word, 20) == 0);
+    /// @dev Raw packing preserves every u32, including values outside the field.
+    function check_wireMontgomeryPacking(bytes32 word) public view {
         uint256 expected;
         for (uint256 i = 0; i < 5; ++i) {
             expected |= _le(word, i * 4) << (i * 48);
@@ -88,6 +87,28 @@ contract VerifierWireSymbolicTest is Test {
         } catch {
             assert(false);
         }
+    }
+
+    function canonical(bytes32) external pure returns (uint256) {
+        KoalaBear5.checkCalldataFieldsLE(4, 20);
+        return EF5.unwrap(KoalaBear5.readCalldataCanonicalLE(4));
+    }
+
+    function check_wireMontgomeryConversion(bytes32 word) public view {
+        (bool ok, bytes memory data) = address(this).staticcall(abi.encodeCall(this.canonical, (word)));
+        assert(ok == (_bad(word, 20) == 0));
+        if (!ok) {
+            assert(data.length == 4 && bytes4(data) == KoalaBear5.NonCanonicalFieldElement.selector);
+            return;
+        }
+
+        // Check the inverse against the wire radix before using it in the scalar reference.
+        assert(mulmod(1 << 32, KoalaBear5.R_INV, PRIME) == 1);
+        uint256 expected;
+        for (uint256 i = 0; i < 5; ++i) {
+            expected |= mulmod(_le(word, i * 4), KoalaBear5.R_INV, PRIME) << (i * 48);
+        }
+        assert(abi.decode(data, (uint256)) == expected);
     }
 
     function sample(bytes32 digestWord) external pure returns (uint256, uint256) {
