@@ -676,7 +676,7 @@ pub fn withdrawal_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aux_stark::{prove, verify};
+    use crate::aux_stark::{AuxVerificationError, prove, verify};
     use crate::{EF, MyPcs};
     use fixtures::rescue24_withdraw_trace;
     use p3_uni_stark::StarkConfig;
@@ -820,7 +820,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn withdraw_air_rejects_flipped_direction_bit() {
         let air = Rescue24WithdrawAir::new(1, 9);
         let (mut trace, pis) = rescue24_withdraw_trace(&air, 0);
@@ -830,6 +829,9 @@ mod tests {
         trace.values[idx] = F::ONE - trace.values[idx];
         let config = test_config();
         let proof = prove(&config, &air, trace, &pis).expect("prove");
-        verify(&config, &air, &proof, &pis).expect("should fail");
+        assert!(matches!(
+            verify(&config, &air, &proof, &pis),
+            Err(AuxVerificationError::OodEvaluationMismatch)
+        ));
     }
 }

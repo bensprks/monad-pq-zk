@@ -109,10 +109,27 @@ This guard cannot prevent a caller from recreating a commitment from a seed.
 
 ## Verification boundaries
 
-Run python3 -I scripts/check_halmos.py with the pinned CI tools. The runner
-checks actual completed paths and rejects loop truncation. Grouping enumerates
-restricted growth strings (5, 5 and 15 partitions), five limb positions and
-one concrete query per path. The arithmetic checks include independent bounded
-partial sums. Repeated-product and replicated-lane tests remain special cases.
-The carry and limb lemmas assume the stated bit/row relations. The full
-compiler, native prover, EVM and random oracle are outside these lemmas.
+[Halmos](../test/VerifierWire.halmos.t.sol) checks field slices of 0–128 bytes,
+raw packing of five 32-bit lanes, conversion from Montgomery form after
+range checks, and the digest and address encoders at fixed offsets.
+The sampling check covers one draw that succeeds within one digest. PoW checks
+cover a zero budget and noncanonical witnesses for budgets of 1–30 bits.
+A valid input must return successfully. The harness catches unexpected reverts
+so the caller can fail the assertion.
+
+In the reference withdrawal, the first 26 public values enter the row
+constraints. The six recipient limbs bind through the transcript alone.
+The [Solidity tests](../test/examples/Rescue24WithdrawVerifier.t.sol) hold the
+challenges fixed to isolate the row checks. The [Rust tests](../prover/tests/verifier_boundary.rs)
+also disable out-of-domain grinding to test recipient binding at the PCS.
+Both verifiers reject changes to each public value and missing or repeated
+Merkle siblings on the shared fixture. Solidity also checks field encodings
+and proof lengths. These are deterministic test profiles.
+
+Run `python3 -I scripts/check_halmos.py` with the pinned CI tools. The runner
+checks the [expected signatures](../test/halmos.txt), successful paths, blocked
+paths and loop cutoffs. Grouping enumerates 5, 5 and 15 partitions, five limb
+positions and one concrete query per path. Arithmetic checks include bounded
+partial sums. Repeated products and replicated lanes are special cases.
+The reference withdrawal's two 30-bit limbs assume the stated bit and row
+relations. These checks do not prove the full AIR, compiler or verifier.

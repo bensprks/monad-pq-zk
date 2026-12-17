@@ -49,7 +49,7 @@ jobs:
           python-version: "3.12"
       - name: Install pinned Halmos & solvers
         run: pip install --no-cache-dir halmos==0.3.3 z3-solver==4.12.6.0 yices-solver==2.6.4.post23
-      - name: Halmos symbolic checks (KoalaBear5, FriFold, Rescue24 SWAR/conservation & DEEP grouping)
+      - name: Run Halmos and check the expected signatures
         run: |
           python3 -I scripts/check_halmos.py
 
@@ -73,7 +73,12 @@ jobs:
           workspaces: prover
       - name: Lint, test & build Rust exporter; verify byte-for-byte fixture parity
         run: |
-          (cd prover && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release --bins)
+          (
+            cd prover
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+            cargo build --locked --release --bins
+          )
           TMP=$(mktemp -d)
           ./prover/target/release/monad-pq-prover \
             --log-height 8 --queries 8 --out-dir "$TMP/arity_8_2"

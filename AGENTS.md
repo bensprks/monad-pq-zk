@@ -40,6 +40,8 @@ forge build --deny warnings
 forge lint --report-unused-suppressions
 python3 -I scripts/check_repo.py --selftest
 forge test -vv
+python3 -I scripts/check_halmos.py
+(cd prover && cargo test --locked)
 python3 -I scripts/monad_bench.py --selftest
 python3 -I scripts/bench_fixtures.py
 ```
